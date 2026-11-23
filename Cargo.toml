@@ -2,7 +2,7 @@
 name = "tinylid"
 version = "0.1.0"
 edition = "2024"
-description = "Spoken language identification (125 languages, 4-bit Whisper-tiny encoder) with no dependencies"
+description = "Spoken language identification (58 languages, 4-bit Whisper-tiny encoder) with no dependencies"
 
 [lib]
 # staticlib / cdylib on demand: cargo rustc --crate-type staticlib (see README)

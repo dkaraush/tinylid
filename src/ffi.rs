@@ -8,6 +8,8 @@
 //! const char* tinylid_language(const void* m, uint32_t i);       // NUL-terminated code, e.g. "uk"
 //! int32_t tinylid_predict(const void* m, const float* audio, size_t n, uint32_t sample_rate,
 //!                         int32_t exact, float* probs_out);     // probs_out[num_languages]; 0 = ok
+//! int32_t tinylid_restrict(const void* m, const float* probs, const char* langs, float* out);
+//!                         // probs limited to a comma-separated list of codes ("ru,en"); 0 = ok
 //! int32_t tinylid_log_mel(const void* m, const float* audio, size_t n, uint32_t sample_rate,
 //!                         float* out);                     // out[80 * 3000], Whisper/Ear input
 //! uint8_t* tinylid_alloc(size_t len); void tinylid_dealloc(uint8_t* p, size_t len);  // wasm only
@@ -67,7 +69,7 @@ pub unsafe extern "C" fn tinylid_predict(
     probs_out: *mut f32,
 ) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || probs_out.is_null() || sample_rate == 0 {
+    if audio.is_null() || probs_out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
@@ -77,15 +79,33 @@ pub unsafe extern "C" fn tinylid_predict(
     0
 }
 
+/// `probs` (num_languages values from tinylid_predict) limited to the comma-separated codes in `langs`, as
+/// `Model::restrict`: a language outside the list gives its probability to its most likely listed close language
+/// (else to `other`). `out` holds num_languages values; `out` may equal `probs`. NULL or empty `langs`: a copy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_restrict(h: *const Handle, probs: *const f32, langs: *const core::ffi::c_char, out: *mut f32) -> i32 {
+    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
+    if probs.is_null() || out.is_null() {
+        return -1;
+    }
+    let n = h.names.len();
+    let p = unsafe { core::slice::from_raw_parts(probs, n) }.to_vec();
+    let list = if langs.is_null() { "" } else { unsafe { core::ffi::CStr::from_ptr(langs) }.to_str().unwrap_or("") };
+    let allowed: Vec<&str> = list.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+    let r = h.model.restrict(&p, &allowed);
+    unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&r[..n]);
+    0
+}
+
 /// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || out.is_null() || sample_rate == 0 {
+    if audio.is_null() || out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
-    let audio = crate::resample(audio, sample_rate, crate::SAMPLE_RATE);
+    let audio = crate::resample(crate::first_30s(audio, sample_rate), sample_rate, crate::SAMPLE_RATE);
     let mel = h.model.log_mel_30s(&audio);
     unsafe { core::slice::from_raw_parts_mut(out, mel.len()) }.copy_from_slice(&mel);
     0

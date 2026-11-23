@@ -1,8 +1,8 @@
 //! Spoken language identification with no dependencies.
 //!
 //! Model: Whisper-tiny encoder (4 layers, d=384) + attention pooling + linear head over the
-//! model's languages (v12: 15 languages + `other`; v7: 125 + `nospeech`), weights
-//! stored as 4-bit integers with one fp16 scale per 32 weights (~4.2 MB file).
+//! model's languages (v15: 58 languages + yue + `other`; v12: 15 + `other`; v7: 125 + `nospeech`), weights
+//! stored as 4-bit integers with one fp16 scale per 32 weights (~4.4 MB file).
 //! Weights are dequantized to f32 on load (~31 MB RAM).
 //!
 //! `no_std` + `alloc` without the default `std` feature; no I/O, no internal threads unless the
@@ -77,6 +77,7 @@ pub struct Model {
     d: usize,
     heads: usize,
     langs: Vec<String>,
+    sisters: Vec<Vec<usize>>, // per language: its close languages (see `restrict`)
     mel_filters: Packed, // n_mels x N_BINS
     dft: Packed,         // (2 * N_BINS) x N_FFT: Hann-windowed cos/sin rows
     pos: Vec<f32>,       // MAX_POS x d sinusoids
@@ -115,7 +116,7 @@ impl<'a> Reader<'a> {
     }
 
     fn f32s(&mut self, n: usize) -> Result<Vec<f32>, &'static str> {
-        Ok(self.take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(self.take(n.checked_mul(4).ok_or("model file truncated")?)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
     }
 
     /// A tensor as written by export_rust.py: f32, or 4-bit with an fp16 scale per `group` weights.
@@ -124,7 +125,7 @@ impl<'a> Reader<'a> {
         if self.u32()? != rows || self.u32()? != cols {
             return Err("unexpected tensor shape");
         }
-        let n = rows * cols;
+        let n = rows.checked_mul(cols).ok_or("unexpected tensor shape")?;
         let data = match kind {
             0 => self.f32s(n)?,
             1 => {
@@ -183,16 +184,26 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 {
+        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+        if ffn.iter().any(|&f| f > 65536) {
+            return Err("bad model header");
+        }
+        // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
+        // (C ABI, wasm), so they still see "uk" and the file stays loadable everywhere.
         let mut langs = Vec::with_capacity(n_langs);
+        let mut sister_names = Vec::with_capacity(n_langs);
         for _ in 0..n_langs {
             let len = r.u8()? as usize;
-            langs.push(String::from_utf8(r.take(len)?.to_vec()).map_err(|_| "bad language code")?);
+            let raw = String::from_utf8(r.take(len)?.to_vec()).map_err(|_| "bad language code")?;
+            let (code, rest) = raw.split_once('\0').unwrap_or((&raw, ""));
+            langs.push(String::from(code));
+            sister_names.push(rest.split(',').filter(|c| !c.is_empty()).map(String::from).collect::<Vec<_>>());
         }
-        let mel_filters = Packed::from_rows(&r.f32s(n_mels * N_BINS)?, n_mels, N_BINS);
+        let sisters = resolve_sisters(&langs, &sister_names);
+        let mel_filters = Packed::from_rows(&r.f32s(n_mels * N_BINS)?, n_mels, N_BINS); // n_mels <= 1024: no overflow
         let conv1 = r.packed(d, n_mels * 3)?;
         let conv1_b = r.vec(d)?;
         let conv2 = r.packed(d, d * 3)?;
@@ -229,6 +240,7 @@ impl Model {
             d,
             heads,
             langs,
+            sisters,
             mel_filters,
             dft: Packed::from_rows(&dft_basis(), 2 * N_BINS, N_FFT),
             pos: sinusoids(MAX_POS, d),
@@ -266,12 +278,14 @@ impl Model {
         self.classify(&mel, padded / HOP, valid)
     }
 
-    /// Like `predict` for audio at any sample rate (resampled to 16 kHz first).
+    /// Like `predict` for audio at any sample rate in [`RATES`] (resampled to 16 kHz first); empty for another rate.
     pub fn predict_resampled(&self, audio: &[f32], sample_rate: u32, mode: Mode) -> Vec<f32> {
         if sample_rate == SAMPLE_RATE {
             self.predict(audio, mode)
+        } else if RATES.contains(&sample_rate) {
+            self.predict(&resample(first_30s(audio, sample_rate), sample_rate, SAMPLE_RATE), mode)
         } else {
-            self.predict(&resample(audio, sample_rate, SAMPLE_RATE), mode)
+            Vec::new()
         }
     }
 
@@ -297,6 +311,21 @@ impl Model {
         let mut idx: Vec<usize> = (0..probs.len().min(self.langs.len())).collect();
         idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
         idx.into_iter().take(n).map(|i| (self.langs[i].as_str(), probs[i])).collect()
+    }
+
+    /// The close languages of language `i` (indexes into `languages()`): what `restrict` hands its probability to.
+    pub fn sisters(&self, i: usize) -> &[usize] {
+        self.sisters.get(i).map_or(&[], |v| v.as_slice())
+    }
+
+    /// `probs` (from `predict`) limited to the languages the host can use, e.g. the user's keyboard languages.
+    /// A language outside `allowed` gives its probability to its most likely allowed close language
+    /// (Ukrainian speech with only "ru" allowed counts as Russian), else to `other` if the model has it, else
+    /// it is dropped; the result sums to 1 over the allowed languages (and `other`). Codes match by their base
+    /// subtag, case-insensitively ("uz-Cyrl" allows "uz"); unknown codes are ignored. An empty `allowed` (or
+    /// one naming no language of the model) returns `probs` unchanged.
+    pub fn restrict(&self, probs: &[f32], allowed: &[&str]) -> Vec<f32> {
+        restrict_probs(&self.langs, &self.sisters, probs, allowed)
     }
 
     /// Whisper log-mel: (frames x n_mels), frames = audio.len() / HOP.
@@ -457,11 +486,25 @@ fn sinusoids(len: usize, d: usize) -> Vec<f32> {
     p
 }
 
-/// Windowed-sinc resampler (Hann window, 16 zero crossings), good enough for LID front ends.
+/// Sample rates `resample` and `predict_resampled` take (the filter length grows with the ratio of the rates).
+pub const RATES: core::ops::RangeInclusive<u32> = 1_000..=768_000;
+
+/// The input samples that the first 30 s of 16 kHz output (all `predict` uses) depend on, plus a margin beyond the
+/// filter's reach (so the result is the same as resampling everything).
+pub fn first_30s(audio: &[f32], rate: u32) -> &[f32] {
+    let n = MAX_SAMPLES as u64 * rate as u64 / SAMPLE_RATE as u64 + 1024;
+    &audio[..audio.len().min(n as usize)]
+}
+
+/// Windowed-sinc resampler (Hann window, 16 zero crossings), good enough for LID front ends. Empty if a rate is outside
+/// [`RATES`].
 /// Filter taps are precomputed per phase (rates reduced by their gcd, e.g. 48k -> 16k has one phase).
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() {
         return input.to_vec();
+    }
+    if !RATES.contains(&from) || !RATES.contains(&to) {
+        return Vec::new();
     }
     let g = gcd(from as u64, to as u64);
     let (up, down) = ((to as u64 / g) as usize, (from as u64 / g) as usize);
@@ -516,4 +559,101 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Close-language groups for model files that carry none (written before the groups were stored in the file).
+const DEFAULT_GROUPS: &[&[&str]] = &[
+    &["uk", "ru", "be"],
+    &["id", "ms"],
+    &["bs", "hr", "sr"],
+    &["cs", "sk"],
+    &["da", "no", "nb", "nn"],
+    &["hi", "ur", "mr"],
+    &["bg", "mk"],
+    &["zh", "yue"],
+    &["th", "lo"],
+];
+
+fn resolve_sisters(langs: &[String], names: &[Vec<String>]) -> Vec<Vec<usize>> {
+    let index = |c: &str| langs.iter().position(|l| l.eq_ignore_ascii_case(c));
+    if names.iter().any(|n| !n.is_empty()) {
+        return names.iter().enumerate().map(|(i, n)| n.iter().filter_map(|c| index(c)).filter(|&j| j != i).collect()).collect();
+    }
+    let mut out = vec![Vec::new(); langs.len()];
+    for g in DEFAULT_GROUPS {
+        let members: Vec<usize> = g.iter().filter_map(|c| index(c)).collect();
+        for &i in &members {
+            out[i].extend(members.iter().copied().filter(|&j| j != i));
+        }
+    }
+    out
+}
+
+fn base(code: &str) -> &str {
+    code.split(['-', '_']).next().unwrap_or(code)
+}
+
+fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allowed: &[&str]) -> Vec<f32> {
+    let n = probs.len().min(langs.len());
+    let ok: Vec<bool> = (0..n).map(|i| allowed.iter().any(|a| base(a).eq_ignore_ascii_case(&langs[i]))).collect();
+    if !ok.iter().any(|&b| b) {
+        return probs.to_vec();
+    }
+    let other = langs.iter().position(|l| l == "other").filter(|&o| o < n);
+    let mut out = vec![0.0f32; probs.len()];
+    for i in 0..n {
+        if ok[i] || Some(i) == other {
+            out[i] += probs[i];
+            continue;
+        }
+        let best = sisters.get(i).into_iter().flatten().copied().filter(|&j| j < n && ok[j]).max_by(|&a, &b| probs[a].total_cmp(&probs[b]));
+        if let Some(j) = best.or(other) {
+            out[j] += probs[i];
+        }
+    }
+    let sum: f32 = out.iter().sum();
+    if sum > 0.0 {
+        out.iter_mut().for_each(|v| *v /= sum);
+    }
+    out
+}
+
+#[cfg(test)]
+mod restrict_tests {
+    use super::*;
+
+    fn langs(c: &[&str]) -> Vec<String> {
+        c.iter().map(|s| String::from(*s)).collect()
+    }
+
+    #[test]
+    fn sister_takes_the_mass() {
+        let l = langs(&["en", "ru", "uk", "other"]);
+        let s = resolve_sisters(&l, &vec![Vec::new(); 4]);
+        let p = [0.1, 0.2, 0.6, 0.1];
+        let r = restrict_probs(&l, &s, &p, &["ru", "en"]);
+        assert!((r[1] - 0.8).abs() < 1e-6 && r[2] == 0.0, "{r:?}");
+        let both = restrict_probs(&l, &s, &p, &["ru", "uk", "en"]);
+        assert!((both[2] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unrelated_goes_to_other_and_empty_list_is_unchanged() {
+        let l = langs(&["en", "fr", "de", "other"]);
+        let s = resolve_sisters(&l, &vec![Vec::new(); 4]);
+        let p = [0.2, 0.5, 0.2, 0.1];
+        let r = restrict_probs(&l, &s, &p, &["en", "de"]);
+        assert!((r[3] - 0.6).abs() < 1e-6 && r[1] == 0.0, "{r:?}");
+        assert_eq!(restrict_probs(&l, &s, &p, &[]), p.to_vec());
+        assert_eq!(restrict_probs(&l, &s, &p, &["xx"]), p.to_vec());
+    }
+
+    #[test]
+    fn embedded_groups_and_subtags() {
+        let l = langs(&["id", "ms", "uz"]);
+        let names = vec![vec![String::from("ms")], vec![String::from("id")], Vec::new()];
+        let s = resolve_sisters(&l, &names);
+        let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
+        assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
 }
