@@ -8,6 +8,8 @@
 //! const char* tinylid_language(const void* m, uint32_t i);       // NUL-terminated code, e.g. "uk"
 //! int32_t tinylid_predict(const void* m, const float* audio, size_t n, uint32_t sample_rate,
 //!                         int32_t exact, float* probs_out);     // probs_out[num_languages]; 0 = ok
+//! void   tinylid_set_threads(void* m, uint32_t threads);      // before sharing m; std builds only
+//! int32_t tinylid_predict_parallel(...);                   // tinylid_predict on those threads
 //! int32_t tinylid_restrict(const void* m, const float* probs, const char* langs, float* out);
 //!                         // probs limited to a comma-separated list of codes ("ru,en"); 0 = ok
 //! int32_t tinylid_log_mel(const void* m, const float* audio, size_t n, uint32_t sample_rate,
@@ -59,6 +61,17 @@ pub unsafe extern "C" fn tinylid_language(h: *const Handle, i: u32) -> *const u8
     unsafe { h.as_ref() }.and_then(|h| h.names.get(i as usize)).map_or(core::ptr::null(), |n| n.as_ptr())
 }
 
+/// Lets `tinylid_predict_parallel` use up to `threads` threads (see `Model::set_threads`). Call it before the model is
+/// used from more than one thread. No effect without `std`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_set_threads(h: *mut Handle, threads: u32) {
+    let Some(h) = (unsafe { h.as_mut() }) else { return };
+    #[cfg(feature = "std")]
+    h.model.set_threads(threads as usize);
+    #[cfg(not(feature = "std"))]
+    let _ = (h, threads);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_predict(
     h: *const Handle,
@@ -68,13 +81,34 @@ pub unsafe extern "C" fn tinylid_predict(
     exact: i32,
     probs_out: *mut f32,
 ) -> i32 {
+    unsafe { predict(h, audio, n, sample_rate, exact, probs_out, false) }
+}
+
+/// `tinylid_predict` on the threads `tinylid_set_threads` allows; the same result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_predict_parallel(
+    h: *const Handle,
+    audio: *const f32,
+    n: usize,
+    sample_rate: u32,
+    exact: i32,
+    probs_out: *mut f32,
+) -> i32 {
+    unsafe { predict(h, audio, n, sample_rate, exact, probs_out, true) }
+}
+
+unsafe fn predict(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, exact: i32, probs_out: *mut f32, parallel: bool) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
     if audio.is_null() || probs_out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
     let mode = if exact != 0 { Mode::Exact } else { Mode::Fast };
-    let probs = h.model.predict_resampled(audio, sample_rate, mode);
+    let probs = if parallel {
+        h.model.predict_resampled_parallel(audio, sample_rate, mode)
+    } else {
+        h.model.predict_resampled(audio, sample_rate, mode)
+    };
     unsafe { core::slice::from_raw_parts_mut(probs_out, probs.len()) }.copy_from_slice(&probs);
     0
 }

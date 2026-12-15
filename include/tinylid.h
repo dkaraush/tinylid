@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Spoken language identification (tinylid). One model instance is immutable after loading and
-   can be shared between threads; tinylid starts no threads of its own. */
+   can be shared between threads; tinylid starts no threads of its own unless allowed (tinylid_set_threads). */
 typedef struct TinylidModel TinylidModel;
 
 /* Parses a model file (tinylid.bin). The bytes are copied; the buffer can be freed afterwards.
@@ -29,6 +29,17 @@ const char *tinylid_language(const TinylidModel *m, uint32_t i);
    Returns 0 on success, -1 on invalid arguments (NULL pointers, another sample rate). */
 int32_t tinylid_predict(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
                         int32_t exact, float *probs_out);
+
+/* Lets tinylid_predict_parallel split its bigger steps over up to `threads` threads (1, the default: only the
+   calling one). The extra threads start on the first parallel prediction, from the thread that calls it, and
+   inherit its CPU affinity (Linux, Android): pin that thread to the cores you want them on. Call it right after
+   tinylid_load, before the model is used from other threads. */
+void tinylid_set_threads(TinylidModel *m, uint32_t threads);
+
+/* tinylid_predict on the threads tinylid_set_threads allows (one parallel prediction at a time: another one meanwhile
+   runs on its caller's thread alone). The same result as tinylid_predict. */
+int32_t tinylid_predict_parallel(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
+                                 int32_t exact, float *probs_out);
 
 /* Limits probabilities from tinylid_predict to the languages the host can use: langs is a comma-separated
    list of codes ("ru,en"; a subtag such as "uz-Cyrl" counts as its base "uz"). A language outside the list gives

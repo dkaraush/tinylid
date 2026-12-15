@@ -5,8 +5,8 @@
 //! stored as 4-bit integers with one fp16 scale per 32 weights (~4.4 MB file).
 //! Weights are dequantized to f32 on load (~31 MB RAM).
 //!
-//! `no_std` + `alloc` without the default `std` feature; no I/O, no internal threads unless the
-//! `threads` feature is on.
+//! `no_std` + `alloc` without the default `std` feature; no I/O, no internal threads unless the host
+//! allows them (`Model::set_threads`, std only) and asks for them (`Model::predict_parallel`).
 //!
 //! ```no_run
 //! let model = tinylid::Model::from_bytes(&std::fs::read("tinylid.bin").unwrap()).unwrap();
@@ -24,6 +24,7 @@ mod compat;
 #[cfg(any(feature = "c-api", feature = "wasm"))]
 mod ffi;
 mod kernels;
+mod par;
 #[cfg(all(not(feature = "std"), feature = "c-api", not(target_arch = "wasm32"), not(test)))]
 mod no_std_runtime;
 
@@ -92,6 +93,8 @@ pub struct Model {
     norm: (Vec<f32>, Vec<f32>),
     head: Packed,
     head_b: Vec<f32>,
+    #[cfg(feature = "std")]
+    exec: Option<alloc::sync::Arc<par::Exec>>,
 }
 
 struct Reader<'a> {
@@ -255,7 +258,43 @@ impl Model {
             norm,
             head,
             head_b,
+            #[cfg(feature = "std")]
+            exec: None,
         })
+    }
+
+    /// Lets `predict_parallel` split its bigger steps over up to `threads` threads (1, the default: only the calling
+    /// one). The extra threads start on the first parallel prediction, from the thread that calls it, and inherit its
+    /// CPU affinity (Linux, Android): pin that thread to the cores you want them on. Results are the same for any
+    /// number of threads. Call it before the model is shared.
+    #[cfg(feature = "std")]
+    pub fn set_threads(&mut self, threads: usize) {
+        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+    }
+
+    /// Runs `predict_parallel`'s steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for
+    /// every i in 0..n, possibly at the same time, and return when all have finished. `threads`: how many it runs at
+    /// once.
+    #[cfg(feature = "std")]
+    pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
+    }
+
+    /// `predict` on the threads `set_threads` allows (one at a time: a second parallel prediction while one runs
+    /// runs on its own thread). The same result as `predict`.
+    pub fn predict_parallel(&self, audio: &[f32], mode: Mode) -> Vec<f32> {
+        #[cfg(feature = "std")]
+        return par::enter(self.exec.as_ref(), || self.predict(audio, mode));
+        #[cfg(not(feature = "std"))]
+        self.predict(audio, mode)
+    }
+
+    /// `predict_resampled` on the threads `set_threads` allows (see `predict_parallel`).
+    pub fn predict_resampled_parallel(&self, audio: &[f32], sample_rate: u32, mode: Mode) -> Vec<f32> {
+        #[cfg(feature = "std")]
+        return par::enter(self.exec.as_ref(), || self.predict_resampled(audio, sample_rate, mode));
+        #[cfg(not(feature = "std"))]
+        self.predict_resampled(audio, sample_rate, mode)
     }
 
     /// Language codes (ISO 639-1 where one exists), in the order of `predict`'s output.
@@ -407,10 +446,10 @@ impl Model {
         let k = gemm(&h, t, &l.k, None);
         let v = gemm(&h, t, &l.v, Some(&l.v_b));
 
-        let mut ctx = vec![0.0; rows * d];
-        let (mut qh, mut kh, mut vh) = (vec![0.0; rows * dh], vec![0.0; t * dh], vec![0.0; t * dh]);
-        for hd in 0..heads {
+        // the heads: independent, each on one thread
+        let heads_out = par::map(heads, 2 * rows * t * dh * heads, |hd| {
             let cols = hd * dh..(hd + 1) * dh;
+            let (mut qh, mut kh, mut vh) = (vec![0.0; rows * dh], vec![0.0; t * dh], vec![0.0; t * dh]);
             for i in 0..t {
                 kh[i * dh..(i + 1) * dh].copy_from_slice(&k[i * d..][cols.clone()]);
                 vh[i * dh..(i + 1) * dh].copy_from_slice(&v[i * d..][cols.clone()]);
@@ -420,7 +459,11 @@ impl Model {
             }
             let mut att = gemm(&qh, rows, &Packed::from_rows(&kh, t, dh), None);
             att.chunks_exact_mut(t).for_each(softmax);
-            let out = gemm(&att, rows, &Packed::from_cols(&vh, t, dh), None);
+            gemm(&att, rows, &Packed::from_cols(&vh, t, dh), None)
+        });
+        let mut ctx = vec![0.0; rows * d];
+        for (hd, out) in heads_out.iter().enumerate() {
+            let cols = hd * dh..(hd + 1) * dh;
             for i in 0..rows {
                 ctx[i * d..][cols.clone()].copy_from_slice(&out[i * dh..(i + 1) * dh]);
             }
@@ -655,5 +698,25 @@ mod restrict_tests {
         let s = resolve_sisters(&l, &names);
         let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
         assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod parallel_tests {
+    use super::*;
+
+    /// The same probabilities on any number of threads (the model file in $TINYLID_MODEL, else tinylid.bin next to
+    /// the crate; skipped without one).
+    #[test]
+    fn parallel_matches_serial() {
+        let path = std::env::var("TINYLID_MODEL").unwrap_or_else(|_| String::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tinylid.bin")));
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let mut model = Model::from_bytes(&bytes).unwrap();
+        let audio: Vec<f32> = (0..12 * SAMPLE_RATE as usize).map(|i| (i as f32 * 0.013).sin() * (i as f32 * 0.0007).cos() * 0.4).collect();
+        let serial = model.predict(&audio, Mode::Fast);
+        for threads in [2, 3, 4] {
+            model.set_threads(threads);
+            assert_eq!(model.predict_parallel(&audio, Mode::Fast), serial, "{threads} threads");
+        }
     }
 }

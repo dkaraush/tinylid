@@ -13,8 +13,8 @@ crate-type = ["rlib"]
 default = ["std"]
 # Without `std` the crate is `no_std` + `alloc`; math comes from the host's libm.
 std = []
-# Split large matrix multiplies across threads (std only). Off by default: on big.LITTLE phones
-# one big core beats several mixed ones, and the host owns concurrency.
+# Kept for builds that name it; threads are now the host's choice at run time (Model::set_threads,
+# predict_parallel), as in tinyasr.
 threads = ["std"]
 # C ABI (include/tinylid.h). Without `std` it also carries the allocator / panic runtime a C host needs.
 c-api = []

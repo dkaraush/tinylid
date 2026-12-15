@@ -58,20 +58,11 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     let (n, k) = (b.n, b.k);
     assert!(a.len() >= m * k);
     let mut out = vec![0.0; m * n];
-    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
-    {
-        let threads = threads_for(m * n * k);
-        if threads > 1 && m >= 2 * MB {
-            let per = m.div_ceil(threads).next_multiple_of(MR);
-            std::thread::scope(|s| {
-                for (a, out) in a[..m * k].chunks(per * k).zip(out.chunks_mut(per * n)) {
-                    s.spawn(move || gemm_rows(a, b, bias, out));
-                }
-            });
-            return out;
-        }
-    }
-    gemm_rows(&a[..m * k], b, bias, &mut out);
+    // row blocks, each on one thread (when the step is worth splitting): every value is computed the same way
+    let rows = if m < 2 * MB { m.max(1) } else { crate::par::block_rows(m, m).next_multiple_of(MR) };
+    crate::par::chunks_mut(&mut out, rows * n, m * n * k, |i, out| {
+        gemm_rows(&a[i * rows * k..(i * rows + out.len() / n.max(1)) * k], b, bias, out)
+    });
     out
 }
 
@@ -242,19 +233,6 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
             }
         }
     }
-}
-
-#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
-fn threads_for(work: usize) -> usize {
-    use std::sync::OnceLock;
-    static N: OnceLock<usize> = OnceLock::new();
-    if work < 4_000_000 {
-        return 1;
-    }
-    *N.get_or_init(|| {
-        let env = std::env::var("TINYLID_THREADS").ok().and_then(|v| v.parse().ok());
-        env.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
-    })
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
