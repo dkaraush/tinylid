@@ -1,3 +1,5 @@
+**ARCHIVED**: tinylid source code was merged into [tinyasr](https://github.com/dkaraush/tinyasr).
+
 # tinylid
 
 **Tiny** **L**anguage **Id**entification from audio speech for 58 languages, as a 4.4 MB quantized model (3.9 MB gzipped) that runs on device.
